@@ -131,9 +131,24 @@ final class WorkspaceFiles {
         Files.createDirectory(dest);
         return dest.toFile();
     }
+    boolean isSubcapture(File file) throws IOException {
+        Path source = path(file, false);
+        Path parent = source.getParent();
+        return parent != null && parent.getFileName() != null
+            && parent.getFileName().toString().equals(Subcaptures.FOLDER)
+            && session(source) && session(parent.getParent())
+            && PacketStore.manifest(file).optString("scope").equals("subcapture");
+    }
+    void guardRename(File file, File active) throws IOException {
+        if (!isSubcapture(file)) {
+            guard(file, active, false);
+        } else if (contains(active, file)) {
+            throw new IOException("总抓包保存后才能重命名子抓包");
+        }
+    }
     File rename(File file, String leaf, File active) throws IOException {
         name(leaf);
-        guard(file, active, false);
+        guardRename(file, active);
         Path source = path(file, false), dest = source.resolveSibling(leaf);
         if (source.equals(dest))
             return source.toFile();

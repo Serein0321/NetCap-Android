@@ -13,7 +13,7 @@ $ndkPath = Join-Path $SdkPath 'ndk\29.0.14206865'
 $buildTools = Join-Path $SdkPath 'build-tools\36.0.0'
 $llvmPath = Join-Path $ndkPath 'toolchains\llvm\prebuilt\windows-x86_64\bin'
 $outDir = Join-Path $projectDir 'build'
-$apkName = 'NetCap-0.6.0-three-features-test.apk'
+$apkName = 'NetCap-0.8.9-process-memory-fix.apk'
 $oldLocation = Get-Location
 $previousTmp = $env:TMP
 $previousTemp = $env:TEMP
@@ -41,6 +41,7 @@ try {
     if (-not $SkipX86) { $targets['x86_64']='x86_64-linux-android33' }
     foreach ($abi in $targets.Keys) {
         Invoke-Checked "$llvmPath\clang++.exe" @("--target=$($targets[$abi])",'-std=c++17','-O2','-Wall','-Wextra','-fPIE','-pie','-static-libstdc++','-pthread','-Wl,-z,max-page-size=16384','native/core.cpp','-o',"build/native/$abi/libnetcap_core.so")
+        Invoke-Checked "$llvmPath\clang++.exe" @("--target=$($targets[$abi])",'-std=c++17','-O2','-Wall','-Wextra','-Werror','-fPIC','-shared','-static-libstdc++','-Wl,-z,max-page-size=16384','native/tls_socket_bridge.cpp','-o',"build/native/$abi/libnetcap_tls_socket_bridge.so")
     }
     Invoke-Checked "$buildTools\aapt2.exe" @('compile','--dir','app/src/main/res','-o','build/resources.zip')
     Invoke-Checked "$buildTools\aapt2.exe" @('link','-I',"$SdkPath\platforms\android-36\android.jar",'--manifest','app/src/main/AndroidManifest.xml','--java','build/generated','--auto-add-overlay','-A','app/src/main/assets','-o','build/resources.apk','build/resources.zip')
@@ -57,6 +58,7 @@ try {
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($apk,(Join-Path $outDir 'dex/classes.dex'),'classes.dex') | Out-Null
         foreach ($abi in $targets.Keys) {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($apk,(Join-Path $outDir "native/$abi/libnetcap_core.so"),"lib/$abi/libnetcap_core.so") | Out-Null
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($apk,(Join-Path $outDir "native/$abi/libnetcap_tls_socket_bridge.so"),"lib/$abi/libnetcap_tls_socket_bridge.so") | Out-Null
         }
     } finally { $apk.Dispose() }
     Invoke-Checked "$buildTools\zipalign.exe" @('-f','-P','16','4','build/unsigned.apk','build/aligned.apk')

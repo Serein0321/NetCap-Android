@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -27,10 +28,16 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
+
+#include "route_supervisor.h"
+#include "route_runtime.h"
+#include "route_controller.h"
 
 static std::atomic<bool> running{true};
 static std::string esc(const std::string& s) {  // 为什么：进程名和错误必须作为数据进入 JSON。
@@ -144,7 +151,7 @@ struct Packet {
     View view;
     uint64_t sec = 0, queued = 0;
     uint32_t us = 0, wire = 0, iface = 0;
-    int uid = -1;
+    int uid = -1, socket_pid = -1;
     bool outgoing = false, unknown = false;
     uint64_t decided = 0, table_age = 0, decision_epoch = 0;
     std::string evidence = "not-requested", reason, iface_name;
@@ -153,7 +160,7 @@ struct Counters {
     std::atomic<uint64_t> received{0}, accepted{0}, written{0}, bytes{0}, kernel{0}, queue{0},
         filtered{0}, unresolved{0}, truncated{0}, up{0}, down{0}, protocol_filtered{0},
         other_uid{0}, unknown_written{0}, unknown_bytes{0}, parse_failed{0}, pending_full{0},
-        expired{0}, ambiguous{0}, kernel_samples{0}, kernel_errors{0};
+        expired{0}, ambiguous{0}, kernel_samples{0}, kernel_errors{0}, unavailable_target_pids{0};
 } counts;
 static bool retain_unknown = false;
 static bool kernel_stats_available = false;
@@ -305,13 +312,13 @@ struct Sink {
             "{\"id\":%llu,\"packetSeconds\":%llu,\"packetMicros\":%u,\"decisionEpochMillis\":%llu,"
             "\"waitMillis\":%llu,\"snapshotAgeMillis\":%llu,\"uid\":%d,\"classification\":\"%s\","
             "\"evidence\":\"%s\",\"reason\":\"%s\",\"interface\":%u,\"interfaceName\":\"%s\","
-            "\"direction\":\"%s\"}\n",
+            "\"direction\":\"%s\",\"socketPid\":%d}\n",
             (unsigned long long)seq, (unsigned long long)p.sec, p.us,
             (unsigned long long)(p.decision_epoch ? p.decision_epoch
                                                   : p.sec * 1000 + p.us / 1000 + delay),
             (unsigned long long)delay, (unsigned long long)p.table_age, p.uid,
             p.unknown ? "unknown" : "selected", p.evidence.c_str(), p.reason.c_str(), p.iface,
-            esc(interface_name).c_str(), p.outgoing ? "outgoing" : "incoming");
+            esc(interface_name).c_str(), p.outgoing ? "outgoing" : "incoming", p.socket_pid);
         if (n < 0 || size_t(n) >= sizeof(data) || !checked_write(audit, data, n)) return false;
         batch.insert(batch.end(), row, row + 64);
         offset += 16 + p.bytes.size();
@@ -397,8 +404,135 @@ static std::string key(int proto, const std::string& a, int ap, const std::strin
     return std::to_string(proto) + "|" + a + "|" + std::to_string(ap) + "|" + b + "|" +
            std::to_string(bp);
 }
-using Sockets = std::map<std::string, int>;
-static Sockets sockets() {  // 为什么：按协议和两端地址关联，避免仅端口相同就认成目标应用。
+template <typename T>
+static bool number(std::string_view value, T& result) {
+    if (value.empty()) return false;
+    auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
+    return parsed.ec == std::errc() && parsed.ptr == value.data() + value.size();
+}
+
+static uint64_t process_start(const std::string& base) {
+    std::ifstream stat(base + "/stat");
+    std::string line;
+    std::getline(stat, line);
+    size_t end = line.rfind(')');
+    if (end != std::string::npos) {
+        std::istringstream fields(line.substr(end + 1));
+        std::string word;
+        for (int field = 3; field <= 22 && fields >> word; field++)
+            if (field == 22) {
+                uint64_t started = 0;
+                return number(word, started) ? started : 0;
+            }
+    }
+    return 0;
+}
+
+struct TargetProcess {
+    int uid = -1, pid = -1;
+    uint64_t started = 0;
+};
+struct CaptureScope {
+    int uid = -1; // -1 means whole-device only when both target collections are empty.
+    std::set<int> package_uids;
+    std::vector<TargetProcess> processes;
+    bool whole_device() const { return uid == -1 && package_uids.empty() && processes.empty(); }
+    bool matches_uid(int candidate) const {
+        return candidate >= 0 && (candidate == uid || package_uids.count(candidate));
+    }
+};
+
+static bool parse_scope(std::string_view argument, CaptureScope& scope) {
+    // Installed applications have a UID before any of their processes exist.
+    if (argument.substr(0, 5) == "uids:") {
+        argument.remove_prefix(5);
+        for (;;) {
+            size_t comma = argument.find(',');
+            int uid = -1;
+            if (!number(argument.substr(0, comma), uid) || uid < 0 ||
+                !scope.package_uids.insert(uid).second)
+                return false;
+            if (comma == std::string_view::npos) return true;
+            argument.remove_prefix(comma + 1);
+        }
+    }
+    if (argument.find(':') == std::string_view::npos)
+        return number(argument, scope.uid) && scope.uid >= -1;
+    std::set<int> seen;
+    for (;;) {
+        size_t comma = argument.find(',');
+        auto rule = argument.substr(0, comma);
+        size_t first = rule.find(':');
+        if (first == std::string_view::npos) return false;
+        size_t second = rule.find(':', first + 1);
+        if (second == std::string_view::npos) return false;
+        TargetProcess target;
+        if (!number(rule.substr(0, first), target.uid) || target.uid < 0 ||
+            !number(rule.substr(first + 1, second - first - 1), target.pid) || target.pid <= 0 ||
+            !number(rule.substr(second + 1), target.started) || target.started == 0 ||
+            !seen.insert(target.pid).second)
+            return false;
+        scope.processes.push_back(target);
+        if (comma == std::string_view::npos) return true;
+        argument.remove_prefix(comma + 1);
+    }
+}
+
+using SocketInodes = std::map<uint64_t, int>;
+static bool process_sockets(const TargetProcess& target, SocketInodes& inodes) {
+    std::string base = "/proc/" + std::to_string(target.pid);
+    if (process_start(base) != target.started) return false;
+    std::ifstream status(base + "/status");
+    std::string line;
+    int uid = -1;
+    while (std::getline(status, line))
+        if (line.rfind("Uid:", 0) == 0) {
+            uid = atoi(line.c_str() + 4);
+            break;
+        }
+    if (uid != target.uid) return false;
+    DIR* descriptors = opendir((base + "/fd").c_str());
+    if (!descriptors) return false;
+    std::vector<uint64_t> found;
+    bool denied = false;
+    while (dirent* entry = readdir(descriptors)) {
+        if (entry->d_name[0] == '.') continue;
+        char link[128];
+        ssize_t bytes = readlinkat(dirfd(descriptors), entry->d_name, link, sizeof(link));
+        if (bytes == -1) {
+            if (errno == EACCES || errno == EPERM) denied = true;
+            continue;
+        }
+        std::string_view name(link, bytes);
+        uint64_t inode = 0;
+        if (name.size() > 9 && name.substr(0, 8) == "socket:[" && name.back() == ']' &&
+            number(name.substr(8, name.size() - 9), inode))
+            found.push_back(inode);
+    }
+    closedir(descriptors);
+    if (denied || process_start(base) != target.started) return false;
+    for (uint64_t inode : found) {
+        auto entry = inodes.emplace(inode, target.pid);
+        if (!entry.second && entry.first->second != target.pid)
+            entry.first->second = 0; // Held by more than one selected process.
+    }
+    return true;
+}
+
+struct SocketOwner {
+    int uid = -1, pid = -1;
+};
+using Sockets = std::map<std::string, SocketOwner>;
+static void add_socket(Sockets& table, const std::string& tuple, SocketOwner owner) {
+    auto entry = table.emplace(tuple, owner);
+    if (entry.second) return;
+    SocketOwner& existing = entry.first->second;
+    if (existing.uid != owner.uid || (existing.pid >= 0) != (owner.pid >= 0))
+        existing = {-2, -1};
+    else if (existing.pid != owner.pid)
+        existing.pid = 0;
+}
+static Sockets sockets(const SocketInodes& inodes, const std::set<int>& target_uids) {
     Sockets out;
     for (bool ipv6 : {false, true})
         for (int proto : {6, 17}) {
@@ -416,21 +550,27 @@ static Sockets sockets() {  // 为什么：按协议和两端地址关联，避�
                 std::string a = proc_addr(t[1], ipv6, ap), b = proc_addr(t[2], ipv6, bp);
                 if (a.empty() || b.empty()) continue;
                 int uid = atoi(t[7].c_str());
+                int pid = -1;
+                if (!target_uids.empty()) {
+                    uint64_t inode = 0;
+                    if (number(t[9], inode)) {
+                        auto match = inodes.find(inode);
+                        if (match != inodes.end()) pid = match->second;
+                    }
+                    // A same-UID socket may have appeared after the descriptor snapshot.
+                    if (pid < 0 && target_uids.count(uid)) uid = -1;
+                }
                 if (a.rfind("::ffff:", 0) == 0) a = a.substr(7);
                 if (b.rfind("::ffff:", 0) == 0) b = b.substr(7);
                 if (a == "0.0.0.0" || a == "::") a = "*";
                 if (b == "0.0.0.0" || b == "::") b = "*";
-                std::string k = key(proto, a, ap, b, bp);
-                auto it = out.find(k);
-                if (it != out.end() && it->second != uid)
-                    it->second = -2;
-                else
-                    out[k] = uid;
+                add_socket(out, key(proto, a, ap, b, bp), {uid, pid});
             }
         }
     return out;
 }
 static int owner_of(Packet& p, const Sockets& table) {
+    p.socket_pid = -1;
     if (p.view.fragmented || p.view.sp == 0) {
         p.evidence = p.view.fragmented ? "fragment" : "no-transport-tuple";
         return -1;
@@ -443,10 +583,14 @@ static int owner_of(Packet& p, const Sockets& table) {
                           key(v.proto, local, lp, "*", 0), key(v.proto, "*", lp, "*", 0)}) {
         auto it = table.find(k);
         if (it != table.end()) {
-            p.evidence = it->second == -2 ? "ambiguous-uid"
-                         : match == 0     ? "exact-socket-tuple"
-                                          : "wildcard-socket-tuple";
-            return it->second;
+            const auto& owner = it->second;
+            p.socket_pid = owner.pid;
+            p.evidence = owner.uid == -2 ? "ambiguous-uid"
+                         : owner.uid < 0 ? "target-socket-inode-unconfirmed"
+                         : owner.pid == 0 ? "multiple-pids-socket-match"
+                         : match == 0   ? "exact-socket-tuple"
+                                        : "wildcard-socket-tuple";
+            return owner.uid;
         }
         match++;
     }
@@ -472,6 +616,7 @@ static void stats(bool final) {
     n("filtered", counts.filtered);
     n("protocolFiltered", counts.protocol_filtered);
     n("otherUidFiltered", counts.other_uid);
+    n("unavailableTargetPids", counts.unavailable_target_pids);
     n("unresolved", counts.unresolved);
     n("unknownWritten", counts.unknown_written);
     n("unknownBytes", counts.unknown_bytes);
@@ -488,9 +633,20 @@ static void stats(bool final) {
     puts(s.str().c_str());
     fflush(stdout);
 }
-static int capture(const std::string& dir, int owner, int target, int protocol, int iface,
+static int capture(const std::string& dir, int owner, const CaptureScope& scope, int protocol, int iface,
                    bool keep_unknown) {
-    retain_unknown = keep_unknown && target >= 0;
+    const bool whole_device = scope.whole_device();
+    retain_unknown = keep_unknown && !whole_device;
+    std::set<int> target_uids;
+    SocketInodes initial;
+    for (const auto& target : scope.processes) {
+        if (!process_sockets(target, initial)) {
+            event("error", "PID " + std::to_string(target.pid) +
+                               " 已退出、身份已变化或无法读取其套接字，请刷新后重选");
+            return 2;
+        }
+        target_uids.insert(target.uid);
+    }
     int fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_ALL));
     if (fd < 0) {
         event("error", std::string("无法创建抓包 socket: ") + strerror(errno));
@@ -535,8 +691,9 @@ static int capture(const std::string& dir, int owner, int target, int protocol, 
                 }
             }
         } join_writer{disk};
-        event("ready",
-              target < 0 ? "整机 IP 抓包已启动" : "应用关联模式已启动；未知归属不会假称精确匹配");
+        event("ready", whole_device ? "整机 IP 抓包已启动"
+                           : scope.processes.empty() ? "应用 UID 抓包已启动"
+                                                     : "选中进程已同时开始抓包");
         std::vector<uint8_t> buffer(262144);
         std::deque<Packet> pending;
         size_t pending_bytes = 0;
@@ -546,14 +703,14 @@ static int capture(const std::string& dir, int owner, int target, int protocol, 
             gettimeofday(&decision_time, nullptr);
             p.decision_epoch = uint64_t(decision_time.tv_sec) * 1000 + decision_time.tv_usec / 1000;
             p.table_age = snapshot ? p.decided - snapshot : 0;
-            if (who == target) {
+            if (who >= 0 && (scope.processes.empty() ? scope.matches_uid(who) : p.socket_pid >= 0)) {
                 p.uid = who;
                 put(std::move(p));
             } else if (who >= 0) {
                 counts.filtered++;
                 counts.other_uid++;
             } else {
-                if (p.evidence == "ambiguous-uid") counts.ambiguous++;
+                if (who == -2) counts.ambiguous++;
                 p.reason = p.view.fragmented ? "fragment-no-owner"
                            : p.view.sp == 0  ? "no-transport-tuple"
                                              : cause;
@@ -566,13 +723,22 @@ static int capture(const std::string& dir, int owner, int target, int protocol, 
             }
         };
         Sockets table;
+        auto snapshot_sockets = [&] {
+            SocketInodes inodes;
+            uint64_t unavailable = 0;
+            for (const auto& target : scope.processes)
+                if (!process_sockets(target, inodes)) unavailable++;
+            counts.unavailable_target_pids =
+                std::max(counts.unavailable_target_pids.load(), unavailable);
+            return sockets(inodes, target_uids);
+        };
         std::map<uint32_t, std::pair<std::string, uint64_t>> interface_names;
         uint64_t refreshed = 0, last_stats = 0, last_space = 0;
         while (running) {
             const uint64_t now = millis();
             bool refreshed_now = false;
-            if (target >= 0 && now - refreshed >= 100) {
-                table = sockets();
+            if (!whole_device && now - refreshed >= 100) {
+                table = snapshot_sockets();
                 refreshed = now;
                 refreshed_now = true;
             }
@@ -678,7 +844,7 @@ static int capture(const std::string& dir, int owner, int target, int protocol, 
                 counts.protocol_filtered++;
                 continue;
             }
-            if (target < 0) {
+            if (whole_device) {
                 p.decided = millis();
                 put(std::move(p));
                 continue;
@@ -694,8 +860,8 @@ static int capture(const std::string& dir, int owner, int target, int protocol, 
                 resolve(p, who, "pending-limit", refreshed);
             }
         }
-        if (target >= 0) {
-            table = sockets();
+        if (!whole_device) {
+            table = snapshot_sockets();
             refreshed = millis();
             for (auto& p : pending) {
                 int who = owner_of(p, table);
@@ -750,16 +916,7 @@ static void processes(bool include_system) {  // 为什么：真实 PID/UID/RSS/
             if (line.rfind("VmRSS:", 0) == 0) rss = atol(line.c_str() + 6);
         }
         if (uid < 0 || (!include_system && uid < 10000)) continue;
-        std::ifstream stat(base + "/stat");
-        std::getline(stat, line);
-        uint64_t started = 0;
-        size_t end = line.rfind(')');
-        if (end != std::string::npos) {
-            std::istringstream ss(line.substr(end + 1));
-            std::string word;
-            for (int field = 3; field <= 22 && ss >> word; field++)
-                if (field == 22) started = strtoull(word.c_str(), nullptr, 10);
-        }
+        uint64_t started = process_start(base);
         printf("{\"pid\":%d,\"uid\":%d,\"rss\":%ld,\"started\":%llu,\"name\":\"%s\"}\n", pid, uid,
                rss, (unsigned long long)started, esc(name).c_str());
     }
@@ -767,6 +924,19 @@ static void processes(bool include_system) {  // 为什么：真实 PID/UID/RSS/
     fflush(stdout);
 }
 static int selftest() {  // 为什么：无需 Root 即可验证畸形头、IPv6 扩展、分片和解析偏移的界限。
+    CaptureScope packages;
+    if (!parse_scope("uids:10001,10002", packages) || packages.whole_device() ||
+        !packages.matches_uid(10001) || !packages.matches_uid(10002) ||
+        packages.matches_uid(10003) || packages.matches_uid(-1)) return 14;
+    for (const char* invalid : {"uids:", "uids:-1", "uids:10001,", "uids:10001,10001",
+                              "uids:10001,-1", "uids:10001:123:456", "uids:2147483648"}) {
+        CaptureScope rejected;
+        if (parse_scope(invalid, rejected)) return 15;
+    }
+    CaptureScope whole, legacy, process;
+    if (!parse_scope("-1", whole) || !whole.whole_device() ||
+        !parse_scope("10001", legacy) || !legacy.matches_uid(10001) || legacy.whole_device() ||
+        !parse_scope("10001:123:456", process) || process.whole_device()) return 16;
     uint8_t udp[32] = {};
     udp[0] = 0x45;
     udp[3] = 32;
@@ -881,12 +1051,12 @@ static int reliability_test(const std::string& dir) {
     sample.view.sp = 1234;
     sample.view.dp = 4321;
     sample.outgoing = true;
-    table[key(17, "10.0.0.1", 1234, "10.0.0.2", 4321)] = 12345;
+    table[key(17, "10.0.0.1", 1234, "10.0.0.2", 4321)] = {12345, -1};
     if (owner_of(sample, table) != 12345 || sample.evidence != "exact-socket-tuple") return 31;
     table.clear();
-    table[key(17, "*", 1234, "*", 0)] = 12345;
+    table[key(17, "*", 1234, "*", 0)] = {12345, -1};
     if (owner_of(sample, table) != 12345 || sample.evidence != "wildcard-socket-tuple") return 32;
-    table[key(17, "*", 1234, "*", 0)] = -2;
+    table[key(17, "*", 1234, "*", 0)] = {-2, -1};
     if (owner_of(sample, table) != -2 || sample.evidence != "ambiguous-uid") return 33;
     std::thread disk([&] { writer(dir, getuid()); });
     for (int i = 0; i < 20; i++) {
@@ -933,6 +1103,12 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, signal_stop);
     std::signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    if (argc >= 2 && strcmp(argv[1], "route-controller") == 0)
+        return netcap_route_controller::run(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "route-session") == 0)
+        return netcap_route_runtime::blocked_session();
+    int route_result = netcap_route::dispatch(argc, argv);
+    if (route_result >= 0) return route_result;
     if (argc == 2 && strcmp(argv[1], "selftest") == 0) return selftest();
     if (argc == 3 && strcmp(argv[1], "writer-test") == 0) {
         struct stat sb{};
@@ -994,7 +1170,12 @@ int main(int argc, char** argv) {
             event("error", "会话目录或应用 UID 校验失败");
             return 1;
         }
-        return capture(argv[2], owner, atoi(argv[4]), atoi(argv[5]), atoi(argv[6]),
+        CaptureScope scope;
+        if (!parse_scope(argv[4], scope)) {
+            event("error", "抓包范围无效");
+            return 1;
+        }
+        return capture(argv[2], owner, scope, atoi(argv[5]), atoi(argv[6]),
                        argc == 8 && strcmp(argv[7], "1") == 0);
     }
     event("error", "不支持的核心命令");

@@ -31,5 +31,16 @@ final class Ids {
     static final int SETTINGS_TOKEN_BLOCK = 1311;
     static final int SETTINGS_NOTE = 1312;
 
+    static final int TLS_SETUP = 1401;
+    static final int TLS_START = 1402;
+    static final int TLS_CLOSE = 1403;
+    static final int TLS_TARGET = 1404;
+    static final int TLS_REFRESH = 1405;
+    static final int TLS_PREVIOUS = 1406;
+    static final int TLS_NEXT = 1407;
+    static final int TLS_SETTINGS = 1408;
+    static final int TLS_NOTICE = 1409;
+    static final int TLS_SCROLL = 1410;
+
     private Ids() {}
 }

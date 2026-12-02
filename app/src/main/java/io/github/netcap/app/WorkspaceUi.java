@@ -64,12 +64,15 @@ final class WorkspaceUi extends ContextThemeWrapper {
     private ProcessCatalog catalog;
     private boolean processBusy;
     private List<AppEntry> processCache = new ArrayList<>();
+    private List<CaptureTargets.Target> captureTargets;
     private final Map<String, AppEntry> appCache = new LinkedHashMap<>();
+    private long appCacheAt;
     private final List<Runnable> processListeners = new ArrayList<>();
     private Exception processError;
-    private long appCacheAt;
     private PacketFilter packetFilter = new PacketFilter();
     private int dataView;
+    private boolean tlsDataView;
+    private int tlsListGeneration;
     private String relatedKey = "", relatedLabel = "";
     private Map<Long, String> bookmarks = new LinkedHashMap<>();
     private final Map<Long, PacketStore.Record> selected = new LinkedHashMap<>();
@@ -81,7 +84,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
     private long knownCount = -1;
     private boolean scrollBusy, exhausted, pageFailed, hasNewer;
     private final Set<Long> loadedIds = new HashSet<>();
-    private Button captureButton;
+    private Button captureButton, subcaptureButton;
     private File selectedSession;
     private long cursor = -1;
     private boolean queryBusy = false, liveRefresh = true;
@@ -89,6 +92,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
     private ListView packetList;
     private final List<PacketStore.Record> records = new ArrayList<>();
     private final List<Dialog> openDialogs = new ArrayList<>();
+    private final Set<Dialog> sensitiveDialogs = new HashSet<>();
     private final Map<Dialog, Runnable> dialogBackActions = new HashMap<>();
     private final Set<Dialog> fixedDialogs = new HashSet<>();
     private final Map<Dialog, Integer> editorHeights = new HashMap<>();
@@ -123,7 +127,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
     private final Runnable tick = new Runnable() {
         public void run() {
             updateStatus();
-            if (tab == 1 && selectedSession != null
+            if (tab == 1 && !tlsDataView && selectedSession != null
                 && selectedSession.equals(CaptureService.activeSession) && liveRefresh
                 && dataView == 0 && selected.isEmpty() && !scrollBusy && !queryBusy
                 && packetList != null && packetList.getFirstVisiblePosition() == 0
@@ -141,6 +145,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
             ThemeUi.overlay(owner));
         service = owner;
         prefs = getSharedPreferences("settings", 0);
+        captureTargets = savedCaptureTargets();
         loadPalette();
         catalog = new ProcessCatalog(this);
         prefs.edit().remove("screenshots").apply();
@@ -412,7 +417,8 @@ final class WorkspaceUi extends ContextThemeWrapper {
     void allowScreenCapture() {
         List<Dialog> windows = new ArrayList<>(openDialogs);
         windows.add(workspace);
-        for (Dialog d : windows) d.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        for (Dialog d : windows)
+            if (!sensitiveDialogs.contains(d)) d.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
     }
     private void applyBackdrop() {
         shell.setBackgroundColor(
@@ -485,6 +491,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
         queryBusy = false;
         status = stats = scope = durationText = rateText = directionText = qualityText = null;
         captureButton = null;
+        subcaptureButton = null;
         body.removeAllViews();
         nav.removeAllViews();
         String[] labels = {"抓包", "数据", "历史", "设置"};
@@ -548,6 +555,11 @@ final class WorkspaceUi extends ContextThemeWrapper {
                 startCapture();
         });
         hero.addView(captureButton, new LinearLayout.LayoutParams(-1, dp(46)));
+        subcaptureButton = compactButton("开始子抓包", () -> {
+            service.toggleSubcapture();
+            service.collapseWorkspace();
+        });
+        hero.addView(subcaptureButton, new LinearLayout.LayoutParams(-1, dp(40)));
         LinearLayout actions = row();
         actions.addView(compactButton("查看数据", () -> {
             selectedSession = CaptureService.activeSession;
@@ -581,17 +593,19 @@ final class WorkspaceUi extends ContextThemeWrapper {
     }
     private void updateStatus() {
         JSONObject j = CaptureService.snapshot();
+        AppEntry currentProcess = null;
+        if (captureTargets.size() == 1)
+            for (AppEntry entry : processCache)
+                if (entry.pkg.equals(captureTargets.get(0).packageName)) {
+                    currentProcess = entry;
+                    break;
+                }
         if (processLabel != null)
-            processLabel.setText("⌁  " + prefs.getString("label", "点击选择应用进程")
-                + (prefs.getInt("uid", -1) < 0
-                        ? " · 整机 IP"
-                        : " · PID " + (prefs.getInt("pid", -1) > 0 ? prefs.getInt("pid", -1) : "—")
-                            + " · UID " + prefs.getInt("uid", -1)));
+            processLabel.setText("⌁  " + captureTargetLabel()
+                + (currentProcess == null ? "" : " · PID " + currentProcess.pid));
         if (processMemory != null)
-            processMemory.setText(prefs.getInt("uid", -1) >= 0 && prefs.contains("rss")
-                    ? DisplayFormat.memory(prefs.getLong("rss", 0))
-                    : "");
-        String pkg = prefs.getInt("uid", -1) < 0 ? "" : prefs.getString("package", "");
+            processMemory.setText(currentProcess == null ? "" : DisplayFormat.memory(currentProcess.rss));
+        String pkg = captureTargets.isEmpty() ? "" : captureTargets.get(0).packageName;
         if (processIcon != null && !pkg.equals(iconPackage)) {
             iconPackage = pkg;
             try {
@@ -606,7 +620,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
         String label = CaptureService.active
             ? (state.equals("checking")          ? "正在检查完整性…"
                       : CaptureService.stopping  ? "正在排空并保存…"
-                      : state.equals("starting") ? "等待 Root 授权…"
+                      : !j.has("captureStarted") ? "正在启动抓包…"
                                                  : "正在记录")
             : state.equals("saved")                                ? "文件已保存"
             : state.equals("attention")                            ? "已保存 · 有完整性提示"
@@ -664,32 +678,33 @@ final class WorkspaceUi extends ContextThemeWrapper {
         String err = j.optString("error");
         if (!j.optString("reportError").isEmpty())
             err += "\n完整性报告失败：" + j.optString("reportError");
+        if (!j.optString("subcaptureError").isEmpty())
+            err += "\n子抓包保存失败：" + j.optString("subcaptureError");
+        if (j.optInt("unavailableTargetPids") > 0)
+            err += "\n" + j.optInt("unavailableTargetPids") + " 个目标进程已退出或无法读取套接字";
         scope.setText(err.trim());
         scope.setVisibility(err.trim().isEmpty() ? View.GONE : View.VISIBLE);
         captureButton.setText(CaptureService.active
                 ? (CaptureService.stopping ? "正在保存…" : "停止并保存")
                 : "开始抓包");
         captureButton.setEnabled(!CaptureService.stopping);
+        subcaptureButton.setVisibility(service.canToggleSubcapture() ? View.VISIBLE : View.GONE);
+        subcaptureButton.setText(service.subcaptureRecording() ? "停止子抓包" : "开始子抓包");
     }
     private void startCapture() {
-        if (prefs.getInt("uid", -1) >= 0) {
-            String pkg = prefs.getString("package", "");
-            try {
-                if (pkg.isEmpty()
-                    || getPackageManager().getApplicationInfo(pkg, 0).uid
-                        != prefs.getInt("uid", -1))
-                    throw new PackageManager.NameNotFoundException();
-            } catch (Exception e) {
-                toast("目标应用的身份已变化，或选中了独立隔离进程。请重新选择当前应用的主进程。");
-                processDialog();
-                return;
-            }
+        try {
+            CaptureTargets.resolve(captureTargets,
+                pkg -> getPackageManager().getApplicationInfo(pkg, 0).uid);
+        } catch (Exception e) {
+            toast("目标应用未安装或当前用户无法访问，请重新选择：" + e.getMessage());
+            processDialog();
+            return;
         }
-        if (prefs.getInt("uid", -1) < 0 && !prefs.getBoolean("scopeChosen", false)) {
+        if (captureTargets.isEmpty() && !prefs.getBoolean("scopeChosen", false)) {
             alert()
                 .setTitle("先确定抓取范围")
                 .setMessage("你还没有选择应用。整机模式会记录所选接口上的所有 IP 流量。")
-                .setPositiveButton("选择应用", (d, w) -> processDialog())
+                .setPositiveButton("选择进程", (d, w) -> processDialog())
                 .setNeutralButton("使用整机模式",
                     (d, w) -> {
                         prefs.edit().putBoolean("scopeChosen", true).apply();
@@ -699,14 +714,14 @@ final class WorkspaceUi extends ContextThemeWrapper {
                 .show();
             return;
         }
-        Intent i = new Intent(this, CaptureService.class)
-                       .setAction(CaptureService.START)
-                       .putExtra("path", baseDir().getAbsolutePath())
-                       .putExtra("label", prefs.getString("label", "整机流量"))
-                       .putExtra("uid", prefs.getInt("uid", -1))
-                       .putExtra("protocol", prefs.getInt("protocol", 0))
-                       .putExtra("iface", prefs.getInt("iface", 0));
         try {
+            Intent i = new Intent(this, CaptureService.class)
+                .setAction(CaptureService.START)
+                .putExtra("path", baseDir().getAbsolutePath())
+                .putExtra("label", captureTargetLabel())
+                .putExtra(CaptureTargets.EXTRA, CaptureTargets.json(captureTargets).toString())
+                .putExtra("protocol", prefs.getInt("protocol", 0))
+                .putExtra("iface", prefs.getInt("iface", 0));
             startForegroundService(i);
             service.collapseWorkspace();
         } catch (Exception e) {
@@ -739,6 +754,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
             d.setOnDismissListener(x -> {
                 restoreFileMenu(d);
                 openDialogs.remove(d);
+                sensitiveDialogs.remove(d);
                 dialogBackActions.remove(d);
                 fixedDialogs.remove(d);
                 editorHeights.remove(d);
@@ -979,11 +995,76 @@ final class WorkspaceUi extends ContextThemeWrapper {
         for (Runnable r : new ArrayList<>(processListeners)) r.run();
         processListeners.clear();
     }
+    private List<CaptureTargets.Target> savedCaptureTargets() {
+        String targets = prefs.getString(CaptureTargets.EXTRA, null);
+        if (targets != null)
+            try {
+                List<CaptureTargets.Target> saved = CaptureTargets.read(targets);
+                prefs.edit().putString(CaptureTargets.EXTRA, CaptureTargets.json(saved).toString())
+                    .remove("pid").remove("rss").apply();
+                return saved;
+            } catch (JSONException e) {
+                prefs.edit().putBoolean("scopeChosen", false).apply();
+                return Collections.emptyList();
+            }
+        String pkg = prefs.getString("package", "");
+        if (!pkg.isEmpty()) {
+            try {
+                List<CaptureTargets.Target> saved = CaptureTargets.read(new JSONArray()
+                    .put(new JSONObject().put("package", pkg)
+                        .put("label", prefs.getString("label", pkg))).toString());
+                prefs.edit().putString(CaptureTargets.EXTRA, CaptureTargets.json(saved).toString())
+                    .remove("pid").remove("rss").apply();
+                return saved;
+            } catch (JSONException e) {
+                prefs.edit().putBoolean("scopeChosen", false).apply();
+            }
+        }
+        return Collections.emptyList();
+    }
+    private String captureTargetLabel() {
+        if (captureTargets.isEmpty())
+            return prefs.getBoolean("scopeChosen", false) ? "整机 IP" : "点击选择进程";
+        String first = captureTargets.get(0).label;
+        return captureTargets.size() == 1 ? first : first + " 等 · " + captureTargets.size() + " 个进程";
+    }
+    private void saveProcessSelection(Collection<AppEntry> entries) throws JSONException {
+        List<CaptureTargets.Target> targets = new ArrayList<>();
+        SharedPreferences.Editor edit = prefs.edit();
+        for (AppEntry e : entries) {
+            targets.add(e.target());
+            edit.putLong("recent:" + e.pkg, System.currentTimeMillis());
+        }
+        AppEntry first = entries.iterator().next();
+        // The separate TLS experiment reads the original single-application setting.
+        if (entries.size() == 1)
+            edit.putInt("uid", first.uid)
+                .putString("label", first.name)
+                .putString("package", first.pkg);
+        else
+            edit.remove("uid").remove("label").remove("package");
+        edit.remove("pid").remove("rss");
+        edit.putString(CaptureTargets.EXTRA, CaptureTargets.json(targets).toString())
+            .putBoolean("scopeChosen", true)
+            .apply();
+        captureTargets = targets;
+    }
     private void processDialog() {
+        if (CaptureService.active) {
+            toast("当前会话目标已固定，请停止后切换");
+            return;
+        }
         LinearLayout box = col();
         box.setPadding(dp(14), dp(14), dp(14), dp(8));
-        TextView title = text("选择应用进程", 18, TEXT);
+        TextView title = text("选择要抓包的进程", 18, TEXT);
         box.addView(title);
+        EditText search = new EditText(this);
+        search.setSingleLine();
+        search.setHint("搜索应用、包名、进程名或 PID");
+        search.setTextSize(13);
+        box.addView(search);
+        box.setFocusableInTouchMode(true);
+        box.requestFocus();
         gap(box, 8);
         FrameLayout frame = new FrameLayout(this);
         ListView list = new ListView(this);
@@ -993,9 +1074,19 @@ final class WorkspaceUi extends ContextThemeWrapper {
         frame.addView(empty, new FrameLayout.LayoutParams(-1, -1));
         list.setEmptyView(empty);
         box.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout footer = row();
+        box.addView(footer);
         Dialog d = dialog("", box);
         sizeDialog(d, true);
-        final List<AppEntry> shown = new ArrayList<>(processCache);
+        Map<String, AppEntry> checked = new LinkedHashMap<>();
+        for (CaptureTargets.Target target : captureTargets) {
+            AppEntry e = new AppEntry();
+            e.pkg = target.packageName;
+            e.name = target.label;
+            e.uid = -1;
+            checked.put(target.key(), e);
+        }
+        final List<AppEntry> shown = new ArrayList<>();
         BaseAdapter adapter = new BaseAdapter() {
             public int getCount() {
                 return shown.size();
@@ -1020,34 +1111,62 @@ final class WorkspaceUi extends ContextThemeWrapper {
                 name.setSingleLine();
                 name.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 labels.addView(name);
-                TextView cmd = text(e.cmd + " · PID " + e.pid, 11, MUTED);
+                TextView cmd = text("PID " + e.pid + " · " + e.cmd, 11, MUTED);
                 cmd.setSingleLine();
                 cmd.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 labels.addView(cmd);
                 line.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
                 line.addView(text(DisplayFormat.memory(e.rss), 12, ACCENT));
+                CheckBox check = new CheckBox(WorkspaceUi.this);
+                check.setClickable(false);
+                check.setFocusable(false);
+                check.setChecked(checked.containsKey(e.target().key()));
+                line.addView(check);
                 return line;
             }
         };
         list.setAdapter(adapter);
-        list.setOnItemClickListener((a, v, i, id) -> {
-            if (CaptureService.active) {
-                toast("当前会话目标已固定，请停止后切换");
+        action(footer, "取消", false, d::dismiss);
+        Button apply = compactButton("确认选择", () -> {
+            if (CaptureService.active || checked.isEmpty())
                 return;
+            try {
+                saveProcessSelection(checked.values());
+                d.dismiss();
+                showTab(0);
+            } catch (JSONException e) {
+                error("无法保存抓包目标", e);
             }
-            AppEntry e = shown.get(i);
-            prefs.edit()
-                .putInt("uid", e.uid)
-                .putInt("pid", e.pid)
-                .putLong("rss", e.rss)
-                .putString("label", e.name)
-                .putString("package", e.pkg)
-                .putBoolean("scopeChosen", true)
-                .putLong("recent:" + e.pkg, System.currentTimeMillis())
-                .apply();
-            d.dismiss();
-            showTab(0);
         });
+        footer.addView(apply, new LinearLayout.LayoutParams(0, dp(40), 1));
+        Runnable updateSelection = () -> {
+            apply.setEnabled(!checked.isEmpty());
+            apply.setText("确认选择 (" + checked.size() + ")");
+            adapter.notifyDataSetChanged();
+        };
+        Runnable filter = () -> {
+            String query = search.getText().toString().trim().toLowerCase(Locale.ROOT);
+            shown.clear();
+            for (AppEntry e : processCache) {
+                if (checked.containsKey(e.pkg))
+                    checked.put(e.pkg, e);
+                if (e.started > 0 && (e.pkg.toLowerCase(Locale.ROOT).contains(query)
+                        || e.cmd.toLowerCase(Locale.ROOT).contains(query)
+                        || e.name.toLowerCase(Locale.ROOT).contains(query)
+                        || Integer.toString(e.pid).contains(query)))
+                    shown.add(e);
+            }
+            updateSelection.run();
+        };
+        search.addTextChangedListener(watcher(s -> filter.run()));
+        list.setOnItemClickListener((a, v, i, id) -> {
+            AppEntry e = shown.get(i);
+            String key = e.target().key();
+            if (checked.remove(key) == null)
+                checked.put(key, e);
+            updateSelection.run();
+        });
+        filter.run();
         refreshProcesses(() -> {
             if (!d.isShowing())
                 return;
@@ -1060,14 +1179,8 @@ final class WorkspaceUi extends ContextThemeWrapper {
                 toast(processError.getMessage());
                 return;
             }
-            int first = list.getFirstVisiblePosition();
-            View v = list.getChildAt(0);
-            int y = v == null ? 0 : v.getTop();
-            shown.clear();
-            shown.addAll(processCache);
-            adapter.notifyDataSetChanged();
-            list.setSelectionFromTop(first, y);
-            empty.setText("没有可选的运行进程");
+            empty.setText("没有匹配的运行进程");
+            filter.run();
         });
     }
     private static final class AppEntry {
@@ -1076,6 +1189,9 @@ final class WorkspaceUi extends ContextThemeWrapper {
         String name, pkg, cmd;
         boolean system, game, main;
         Drawable icon;
+        CaptureTargets.Target target() {
+            return new CaptureTargets.Target(pkg, name);
+        }
     }
     private interface Changed {
         void changed(String s);
@@ -1113,6 +1229,20 @@ final class WorkspaceUi extends ContextThemeWrapper {
         }
         LinearLayout page = col();
         body.addView(page);
+        LinearLayout dataKinds = row();
+        Button packetsKind = compactButton("抓包记录", () -> { tlsDataView = false; showTab(1); });
+        Button tlsKind = compactButton("TLS 明文", () -> { tlsDataView = true; showTab(1); });
+        packetsKind.setTextColor(tlsDataView ? MUTED : ACCENT);
+        tlsKind.setTextColor(tlsDataView ? ACCENT : MUTED);
+        packetsKind.setBackground(background(tlsDataView ? BG : palette.active, 8));
+        tlsKind.setBackground(background(tlsDataView ? palette.active : BG, 8));
+        dataKinds.addView(packetsKind, new LinearLayout.LayoutParams(0, dp(38), 1));
+        dataKinds.addView(tlsKind, new LinearLayout.LayoutParams(0, dp(38), 1));
+        page.addView(dataKinds);
+        if (tlsDataView) {
+            tlsSessionsPage(page);
+            return;
+        }
         LinearLayout bar = landscape() ? row() : col();
         LinearLayout tabs = row(), tools = row();
         viewTabs.clear();
@@ -1352,9 +1482,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
         if (searchTool.active)
             f += " · 搜索中";
         dataInfo.setText(
-            (selectedSession != null && selectedSession.getName().equals("unattributed")
-                    ? "归属未知 · "
-                    : "")
+            (isUnattributedSession(selectedSession) ? "归属未知 · " : "")
             + (queryBusy         ? "读取中 · "
                     : pageFailed ? "读取失败，点击重试 · "
                                  : "")
@@ -1753,6 +1881,158 @@ final class WorkspaceUi extends ContextThemeWrapper {
         box.addView(footer);
         sizeEditor(d, 340);
     }
+    /** TLS records belong to private proxy sessions, not individual PCAP packets. */
+    private void tlsSessionsPage(LinearLayout page) {
+        LinearLayout header = row();
+        TextView title = text("TLS 明文会话", 16, TEXT);
+        title.setTypeface(null, Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout entries = col();
+        TextView statusText = text("正在读取…", 12, MUTED);
+        Button refresh = compactButton("刷新", () -> loadTlsSessions(entries, statusText));
+        header.addView(refresh, new LinearLayout.LayoutParams(dp(64), dp(38)));
+        page.addView(header);
+        page.addView(text("明文按连接保存，和原始数据包尚未建立准确的一一对应。", 12, MUTED));
+        page.addView(statusText);
+        ScrollView list = scroll();
+        list.addView(entries);
+        page.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        loadTlsSessions(entries, statusText);
+    }
+    private boolean tlsSessionActive(String id) {
+        for (JSONObject state : new JSONObject[] {TlsTransparentService.snapshot(), TlsProxyService.snapshot()}) {
+            String phase = state.optString("state");
+            if (id.equals(state.optString("sessionId"))
+                && ("starting".equals(phase) || "running".equals(phase) || "stopping".equals(phase)))
+                return true;
+        }
+        return false;
+    }
+    private void loadTlsSessions(LinearLayout entries, TextView statusText) {
+        final int request = ++tlsListGeneration, pageGeneration = generation;
+        statusText.setText("正在读取…");
+        io.execute(() -> {
+            List<String> found;
+            Map<String, Long> modified = new HashMap<>();
+            try { found = AndroidTlsSessionStore.sessions(getApplicationContext()); }
+            catch (Exception error) { found = null; }
+            if (found != null) for (String id : found) {
+                try { modified.put(id, AndroidTlsSessionStore.sessionModified(getApplicationContext(), id)); }
+                catch (IOException ignored) {}
+            }
+            final List<String> result = found;
+            post(() -> {
+                if (tab != 1 || !tlsDataView || generation != pageGeneration || request != tlsListGeneration)
+                    return;
+                entries.removeAllViews();
+                if (result == null) { statusText.setText("无法读取本机 TLS 会话"); return; }
+                if (result.isEmpty()) { statusText.setText("暂无 TLS 明文记录"); return; }
+                statusText.setText("本机全部 TLS 会话 · 时间为最后更新");
+                java.text.DateFormat timeFormat = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
+                for (String id : result) {
+                    boolean active = tlsSessionActive(id);
+                    LinearLayout line = row();
+                    LinearLayout info = col();
+                    Long time = modified.get(id);
+                    TextView name = text(time == null || time <= 0 ? "会话 " + id.substring(0, 8)
+                        : timeFormat.format(new Date(time)), 14, TEXT);
+                    name.setTypeface(null, Typeface.BOLD);
+                    info.addView(name);
+                    info.addView(text((active ? "正在记录" : "已停止或中断")
+                        + " · " + id.substring(0, 8) + " · 点击查看", 11, MUTED));
+                    info.setPadding(dp(10), dp(7), dp(8), dp(7));
+                    info.setBackground(background(SURFACE, 10));
+                    info.setContentDescription("查看 TLS 会话 " + id);
+                    info.setOnClickListener(v -> openTlsSession(id));
+                    line.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+                    Button delete = compactButton("删除", () -> confirmTlsDelete(id, entries, statusText));
+                    delete.setTextColor(RED);
+                    delete.setEnabled(!active);
+                    line.addView(delete, new LinearLayout.LayoutParams(dp(58), dp(44)));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                    lp.topMargin = dp(8);
+                    entries.addView(line, lp);
+                }
+            });
+        });
+    }
+    private void confirmTlsDelete(String id, LinearLayout entries, TextView statusText) {
+        alert().setTitle("删除这条 TLS 会话？")
+            .setMessage("将永久删除本机保存的明文记录，不影响 CA 或系统信任。正在记录的会话不能删除。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("删除", (dialog, which) -> io.execute(() -> {
+                String result;
+                try { result = AndroidTlsSessionStore.deleteSession(getApplicationContext(), id) ? "已删除" : "会话已不存在"; }
+                catch (Exception error) { result = "删除失败，会话可能仍在记录或存储不可用"; }
+                final String message = result;
+                post(() -> {
+                    toast(message);
+                    if (tab == 1 && tlsDataView && entries.isAttachedToWindow())
+                        loadTlsSessions(entries, statusText);
+                });
+            })).show();
+    }
+    private void openTlsSession(String id) {
+        LinearLayout box = col();
+        box.setPadding(dp(12), dp(10), dp(12), dp(8));
+        LinearLayout header = row();
+        TextView title = text("TLS 明文 · " + id.substring(0, 8), 16, TEXT);
+        title.setTypeface(null, Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        box.addView(header);
+        TextView state = text("正在读取…", 12, MUTED);
+        box.addView(state);
+        TextView content = text("", 12, TEXT);
+        content.setTypeface(Typeface.MONOSPACE);
+        content.setTextIsSelectable(false);
+        ScrollView scroll = scroll();
+        scroll.addView(content);
+        box.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout navigation = row();
+        box.addView(navigation);
+        Dialog d = dialog("", box);
+        sensitiveDialogs.add(d);
+        d.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        tool(header, "close", "关闭", d::dismiss);
+        int[] current = {0}, request = {0};
+        Button previous = compactButton("上一页", () -> {}), next = compactButton("下一页", () -> {});
+        Button refresh = compactButton("刷新", () -> {});
+        navigation.addView(previous, new LinearLayout.LayoutParams(0, dp(40), 1));
+        navigation.addView(refresh, new LinearLayout.LayoutParams(0, dp(40), 1));
+        navigation.addView(next, new LinearLayout.LayoutParams(0, dp(40), 1));
+        java.util.function.IntConsumer read = index -> {
+            final int token = ++request[0];
+            previous.setEnabled(false); next.setEnabled(false); refresh.setEnabled(false);
+            state.setText("正在读取…");
+            io.execute(() -> {
+                AndroidTlsSessionStore.Page result = null;
+                try { result = AndroidTlsSessionStore.previewPage(getApplicationContext(), id, index); }
+                catch (Exception ignored) {}
+                final AndroidTlsSessionStore.Page loaded = result;
+                post(() -> {
+                    if (!d.isShowing() || request[0] != token) return;
+                    refresh.setEnabled(true);
+                    if (loaded == null) {
+                        state.setText("读取失败：记录可能已删除、损坏或密钥不可用");
+                        previous.setEnabled(current[0] > 0);
+                        return;
+                    }
+                    current[0] = index;
+                    state.setText("第 " + (index + 1) + " 页 · " + (loaded.active
+                        ? "正在记录，显示当前快照，可刷新" : "已停止或中断，完整性以内容提示为准"));
+                    content.setText(loaded.text);
+                    scroll.scrollTo(0, 0);
+                    previous.setEnabled(index > 0);
+                    next.setEnabled(loaded.hasMore);
+                });
+            });
+        };
+        previous.setOnClickListener(v -> read.accept(current[0] - 1));
+        next.setOnClickListener(v -> read.accept(current[0] + 1));
+        refresh.setOnClickListener(v -> read.accept(current[0]));
+        sizeDialog(d, true);
+        read.accept(0);
+    }
     private void compareSelected() {
         if (selected.size() != 2)
             return;
@@ -1905,7 +2185,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
                         return;
                     }
                     if (n == 2) {
-                        File candidate = selectedSession.getName().equals("unattributed")
+                        File candidate = isUnattributedSession(selectedSession)
                             ? selectedSession.getParentFile()
                             : new File(selectedSession, "unattributed");
                         if (!new File(candidate, "packets.idx").isFile()) {
@@ -1921,6 +2201,11 @@ final class WorkspaceUi extends ContextThemeWrapper {
                 })
             .setNegativeButton("取消", null)
             .show();
+    }
+    private static boolean isUnattributedSession(File session) {
+        return session != null && session.getName().equals("unattributed")
+            && session.getParentFile() != null
+            && !Subcaptures.FOLDER.equals(session.getParentFile().getName());
     }
     private void flowDialog() {
         if (selectedSession == null) {
@@ -2058,6 +2343,12 @@ final class WorkspaceUi extends ContextThemeWrapper {
                     hero.addView(text("被动观察 · 未解密正文", 11, MUTED));
                     gap(hero, 5);
                     hero.addView(text(r.status, 12, TEXT));
+                    fullButton(hero, "查看本机 TLS 明文会话", false, () -> {
+                        owner.dismiss();
+                        tlsDataView = true;
+                        showTab(1);
+                    });
+                    hero.addView(text("会话与当前数据包的对应关系尚未确认。", 11, MUTED));
                     LinearLayout layout = landscape() ? row() : col();
                     layout.setGravity(Gravity.TOP);
                     LinearLayout left = col(), right = col();
@@ -2639,7 +2930,13 @@ final class WorkspaceUi extends ContextThemeWrapper {
         actions.add(new FileAction("导出", "export", 1, () -> exportDialog(file)));
         actions.add(new FileAction("查看报告", "report", 1, () -> reportDialog(file)));
         actions.add(new FileAction("会话概览", "overview", 1, () -> sessionOverview(file)));
+        addSubcaptureFolderAction(actions, file);
         showFileMenu(file.getName(), anchor, Float.NaN, Float.NaN, actions);
+    }
+    private void addSubcaptureFolderAction(List<FileAction> actions, File file) {
+        File clips = new File(file, Subcaptures.FOLDER);
+        if (clips.isDirectory())
+            actions.add(new FileAction("子抓包", "folder", 1, () -> enterDirectory(clips)));
     }
     private void fileMenu(WorkspaceFiles.Item e, View anchor, float pressX, float pressY) {
         if (e.link) {
@@ -2671,12 +2968,17 @@ final class WorkspaceUi extends ContextThemeWrapper {
                 () -> clipboard(Collections.singletonList(e.file), true)));
             actions.add(new FileAction("移动到文件夹", "move", 1,
                 () -> collectionDialog(Collections.singletonList(e.file))));
+        }
+        try {
+            browser().guardRename(e.file, activeFile());
             actions.add(new FileAction("重命名", "rename", 1, () -> renameFile(e.file)));
+        } catch (IOException ignored) {
         }
         if (e.session) {
             actions.add(new FileAction("导出", "export", 2, () -> exportDialog(e.file)));
             actions.add(new FileAction("查看报告", "report", 2, () -> reportDialog(e.file)));
             actions.add(new FileAction("会话概览", "overview", 2, () -> sessionOverview(e.file)));
+            addSubcaptureFolderAction(actions, e.file);
         } else if (!e.directory && e.file.getName().toLowerCase(Locale.ROOT).endsWith(".pcap"))
             actions.add(new FileAction("导入分析", "import", 2, () -> importFile(e.file)));
         actions.add(new FileAction("多选", "select", 3, () -> {
@@ -3035,7 +3337,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
     private void renameFile(File file) {
         try {
             WorkspaceFiles fs = browser();
-            fs.guard(file, activeFile(), false);
+            fs.guardRename(file, activeFile());
             editTextDialog("重命名实际文件 / 文件夹", file.getName(), name -> {
                 File renamed = fs.rename(file, name, activeFile());
                 WorkspaceFiles.Result r = new WorkspaceFiles.Result();
@@ -3247,6 +3549,17 @@ final class WorkspaceUi extends ContextThemeWrapper {
                         quality.addView(text(m.optString("error"), 12, RED));
                     information(content, "抓取目标",
                         e.target + (m.optInt("uid", -1) >= 0 ? " · UID " + m.optInt("uid") : ""));
+                    JSONArray processes = m.optJSONArray("processes");
+                    if (processes != null)
+                        for (int i = 0; i < processes.length(); i++) {
+                            JSONObject process = processes.optJSONObject(i);
+                            if (process != null && process.optInt("pid", -1) > 0)
+                                information(content, "PID " + process.optInt("pid"),
+                                    process.optString("process") + " · UID " + process.optInt("uid"));
+                            else if (process != null && process.has("package"))
+                                information(content, "应用包名", process.optString("package")
+                                    + " · UID " + process.optInt("uid"));
+                        }
                     information(content, "所在文件夹", file.getParentFile().getName());
                     if (m.has("finished"))
                         information(content, "结束时间", date(m.optLong("finished")));
@@ -3325,12 +3638,19 @@ final class WorkspaceUi extends ContextThemeWrapper {
             .setItems(labels,
                 (d, p) -> {
                     String type = types[p];
-                    File target = new File(getExternalFilesDir(null), "exports");
-                    if (!target.isDirectory() && !target.mkdirs()) {
-                        toast("无法创建默认导出目录");
-                        return;
+                    String previous = prefs.getString("lastExportDirectory", "");
+                    File target = previous.isEmpty() ? null : new File(previous);
+                    if (target == null || !target.isDirectory() || !target.canRead() || !target.canWrite()) {
+                        target = new File(getExternalFilesDir(null), "exports");
+                        if (!target.isDirectory() && !target.mkdirs()) {
+                            toast("无法创建默认导出目录");
+                            return;
+                        }
                     }
-                    folderDialog(target, dir -> exportName(session, dir, type));
+                    folderDialog(target, dir -> {
+                        prefs.edit().putString("lastExportDirectory", dir.getAbsolutePath()).apply();
+                        exportName(session, dir, type);
+                    });
                 })
             .setNegativeButton("取消", null)
             .show();
@@ -3554,7 +3874,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
                 showTab(3);
             }));
         LinearLayout capture = preferencesCard(left, "02", "采集策略");
-        preference(capture, "抓取范围", prefs.getInt("uid", -1) < 0 ? "整机 IP" : "选中应用",
+        preference(capture, "抓取范围", captureTargetLabel(),
             "select", () -> {
                 if (CaptureService.active) {
                     toast("请先停止后切换目标");
@@ -3568,6 +3888,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
                                 processDialog();
                             else {
                                 prefs.edit()
+                                    .remove(CaptureTargets.EXTRA)
                                     .putInt("uid", -1)
                                     .putInt("pid", -1)
                                     .remove("rss")
@@ -3575,6 +3896,7 @@ final class WorkspaceUi extends ContextThemeWrapper {
                                     .putString("label", "整机流量")
                                     .putBoolean("scopeChosen", true)
                                     .apply();
+                                captureTargets = Collections.emptyList();
                                 showTab(3);
                             }
                         })

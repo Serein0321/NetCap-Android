@@ -7,14 +7,15 @@ import org.json.JSONObject;
 final class BubbleState {
     enum Mode { IDLE, STARTING, RECORDING, STOPPING, CHECKING, ERROR }
     final Mode mode;
-    final boolean expanded, attention;
+    final boolean expanded, attention, hasTiming;
     final long written, up, down, elapsed;
     final String label, clock, total, sent, received, description;
-    private BubbleState(Mode mode, boolean expanded, boolean attention, long written, long up,
-        long down, long elapsed, long unknown) {
+    private BubbleState(Mode mode, boolean expanded, boolean attention, boolean hasTiming,
+        long written, long up, long down, long elapsed, long unknown) {
         this.mode = mode;
         this.expanded = expanded;
         this.attention = attention;
+        this.hasTiming = hasTiming;
         this.written = written;
         this.up = up;
         this.down = down;
@@ -60,11 +61,12 @@ final class BubbleState {
         boolean attention = mode == Mode.ERROR || !j.optString("error").isEmpty()
             || state.equals("attention") || state.equals("interrupted")
             || j.optLong("kernelDrops") > 0 || j.optLong("queueDrops") > 0
-            || j.optLong("truncated") > 0;
+            || j.optLong("truncated") > 0 || j.optInt("unavailableTargetPids") > 0;
         if (starting)
             attention = false;
-        return new BubbleState(mode, active || stopping, attention, written, up, down, elapsed,
-            starting ? 0 : Math.max(0, j.optLong("unknownWritten")));
+        boolean hasTiming = !starting && (j.has("captureElapsedStart") || elapsed > 0);
+        return new BubbleState(mode, active || stopping, attention, hasTiming, written, up, down,
+            elapsed, starting ? 0 : Math.max(0, j.optLong("unknownWritten")));
     }
     static String compact(long n) {
         n = Math.max(0, n);

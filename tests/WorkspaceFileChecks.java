@@ -230,6 +230,7 @@ public final class WorkspaceFileChecks {
             "cancelled delete reports partial result");
         need(new File(partial, "session.json").isFile(),
             "partial delete preserves top session marker");
+        checkSubcaptures();
         String longUnicode = String.join("", Collections.nCopies(58, "🌿"));
         File unicode = write(root, longUnicode, "unicode");
         fs.transfer(Collections.singletonList(unicode), dest, false, null, never, quiet);
@@ -263,9 +264,83 @@ public final class WorkspaceFileChecks {
             need(idle.x == drag.x && idle.y == drag.y,
                 "same translation regardless of aspect ratio " + i);
         }
+        for (int[] size : new int[][] {{48, 48}, {136, 44}, {28, 44}}) {
+            BubbleLayout min = BubbleLayout.drag(1080, 2400, 0, 0, 0, 0, -100, -100,
+                size[0], size[1], 0);
+            BubbleLayout max = BubbleLayout.drag(1080, 2400, 0, 0, 0, 0, 2000, 3000,
+                size[0], size[1], 0);
+            need(min.x == 0 && min.y == 0, "top and left edges");
+            need(max.x + max.width == 1080 && max.y + max.height == 2400,
+                "bottom and right edges");
+        }
         System.out.println("PASS " + checks
             + (" file-workspace/drag assertions; real copy/move/rename/delete, guards, nested "
                 + "sessions, cancellation; symlink=")
             + symlink);
+    }
+
+    private static void checkSubcaptures() throws Exception {
+        byte[] jump = WorkbenchChecks.udp(new byte[] {1}, false);
+        byte[] shot = WorkbenchChecks.udp(new byte[] {2}, true);
+        File main = WorkbenchChecks.session("match", Arrays.asList(jump, shot, jump, shot));
+        File index = new File(main, "packets.idx");
+        long first;
+        try (RandomAccessFile rows = new RandomAccessFile(index, "rw")) {
+            PacketStore.Record packet = PacketStore.row(rows, main, 0);
+            first = packet.seconds * 1_000_000 + packet.micros;
+            // Simulate a packet written later due to delayed attribution.
+            packet.seconds += 2;
+            packet.uid = 12345;
+            packet.dir = 1;
+            ByteArrayOutputStream data = new ByteArrayOutputStream();
+            PacketStore.writeRow(data, packet);
+            rows.seek(0);
+            rows.write(data.toByteArray());
+        }
+        String indexBefore = WorkbenchChecks.digest(index);
+        String pcapBefore = WorkbenchChecks.digest(PacketStore.segment(main, 1));
+        Subcaptures clips = new Subcaptures();
+        clips.toggle(first);
+        clips.toggle(first + 1_000_000);
+        clips.toggle(first + 1_000_000);
+        clips.toggle(first + 2_000_000);
+        clips.toggle(first + 2_000_000);
+        clips.close(first + 3_000_000);
+        clips.toggle(first + 4_000_000);
+        need(!clips.recording(), "main stop closes the active interval and disables restarts");
+        clips.save(main, new JSONObject().put("state", "saved").put("uid", 12345));
+        File folder = new File(main, Subcaptures.FOLDER);
+        File empty = new File(folder, "子抓包_001");
+        File one = new File(folder, "子抓包_002");
+        File two = new File(folder, "子抓包_003");
+        need(PacketStore.segment(empty, 1).length() == 24, "empty interval has a valid header");
+        need(PacketStore.count(one) == 1 && PacketStore.count(two) == 2,
+            "adjacent intervals are half open and include out of order packets");
+        try (RandomAccessFile rows = new RandomAccessFile(new File(two, "packets.idx"), "r")) {
+            PacketStore.Record packet = PacketStore.row(rows, two, 0);
+            need(packet.id == 1 && packet.uid == 12345 && packet.dir == 1
+                && Arrays.equals(PacketStore.bytes(packet), jump),
+                "subcapture preserves packet bytes and index metadata");
+            need(Arrays.equals(PacketStore.bytes(PacketStore.row(rows, two, 1)), jump),
+                "second offset is readable");
+        }
+        need(WorkbenchChecks.digest(index).equals(indexBefore)
+                && WorkbenchChecks.digest(PacketStore.segment(main, 1)).equals(pcapBefore),
+            "main capture unchanged");
+        reject(() -> fs.rename(two, "开枪", main), "rename locked while main capture saves");
+        reject(() -> fs.rename(new File(two, "packets.idx"), "other", null),
+            "subcapture internals are protected");
+        File renamed = fs.rename(two, "开枪", null);
+        need(!two.exists() && PacketStore.count(renamed) == 2, "rename keeps child capture usable");
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        PacketStore.export(main, archive, "zip");
+        boolean included = false;
+        try (java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(
+                 new ByteArrayInputStream(archive.toByteArray()))) {
+            java.util.zip.ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null)
+                included |= entry.getName().equals(Subcaptures.FOLDER + "/开枪/packets.idx");
+        }
+        need(included, "whole session ZIP includes the renamed subcapture");
     }
 }

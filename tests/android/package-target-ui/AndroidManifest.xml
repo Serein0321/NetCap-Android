@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.netcap.packagetargettests">
+    <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="36" />
+    <application android:label="NetCap package target checks" android:debuggable="true" />
+    <instrumentation android:name="io.github.netcap.app.PackageTargetUiChecks" android:targetPackage="io.github.netcap.app" android:functionalTest="true" />
+</manifest>

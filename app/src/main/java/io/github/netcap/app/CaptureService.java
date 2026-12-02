@@ -1,5 +1,8 @@
 package io.github.netcap.app;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.*;
 import android.content.*;
 import android.content.pm.ServiceInfo;
@@ -7,6 +10,8 @@ import android.graphics.PixelFormat;
 import android.os.*;
 import android.provider.Settings;
 import android.view.*;
+import android.view.animation.OvershootInterpolator;
+import android.view.animation.PathInterpolator;
 import android.widget.*;
 import java.io.*;
 import java.lang.Process;
@@ -26,6 +31,7 @@ public final class CaptureService extends Service {
     static volatile boolean active = false, stopping = false;
     private volatile Process child;
     private volatile boolean requestedStop;
+    private volatile Subcaptures subcaptures;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private static final ScheduledExecutorService deadlines =
         Executors.newSingleThreadScheduledExecutor(r -> {
@@ -37,13 +43,15 @@ public final class CaptureService extends Service {
     private Context overlayContext;
     private CaptureBubble ball;
     private int ballAnchorX, ballAnchorY;
+    private int foldedSide;
+    private ValueAnimator ballTransition;
     private boolean ballDragging;
     private final Runnable ballTick = new Runnable() {
         public void run() {
             if (ball == null || exiting)
                 return;
             updateBall();
-            if (ball != null && ball.expanded())
+            if (ball != null && ball.showsCaptureStatus())
                 windows.postDelayed(this, 1000);
         }
     };
@@ -328,25 +336,41 @@ public final class CaptureService extends Service {
         active = true;
         stopping = false;
         requestedStop = false;
+        cancelBallTransition();
+        foldedSide = 0;
+        Subcaptures clips = new Subcaptures();
+        subcaptures = clips;
         synchronized (LOCK) {
             live = new JSONObject();
         }
         startForeground(10, notification("等待 Root 核心启动"),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         String path = intent.getStringExtra("path"), label = intent.getStringExtra("label");
+        String targets = intent.getStringExtra(CaptureTargets.EXTRA);
         int uid = intent.getIntExtra("uid", -1), proto = intent.getIntExtra("protocol", 0),
             iface = intent.getIntExtra("iface", 0);
-        worker.execute(() -> capture(path, label, uid, proto, iface));
+        worker.execute(() -> capture(path, label, targets, uid, proto, iface, clips));
         showBall();
         return START_NOT_STICKY;
     }
-    private void capture(String path, String label, int uid, int proto, int iface) {
+    private void capture(String path, String label, String selection, int legacyUid, int proto,
+        int iface, Subcaptures clips) {
         JSONObject meta = new JSONObject();
         File session = null;
         boolean terminal = false;
         RootWindowLease authorization = null;
         NetworkTimeline timeline = null;
         try {
+            List<CaptureTargets.Target> targets = selection == null ? Collections.emptyList()
+                : CaptureTargets.resolve(CaptureTargets.read(selection),
+                    pkg -> getPackageManager().getApplicationInfo(pkg, 0).uid);
+            Set<Integer> uids = CaptureTargets.uids(targets);
+            if (selection == null && legacyUid >= 0)
+                uids.add(legacyUid);
+            String targetArgument = selection == null ? Integer.toString(legacyUid)
+                : CaptureTargets.commandArgument(targets);
+            boolean wholeDevice = uids.isEmpty();
+            int uid = uids.size() == 1 ? uids.iterator().next() : -1;
             File base = new File(path);
             if (!base.isDirectory() && !base.mkdirs())
                 throw new IOException("保存目录不可用");
@@ -366,7 +390,7 @@ public final class CaptureService extends Service {
                 throw new IOException("无法创建新的会话目录");
             activeSession = session;
             boolean keepUnknown =
-                uid >= 0 && getSharedPreferences("settings", 0).getBoolean("keepUnknown", false);
+                !wholeDevice && getSharedPreferences("settings", 0).getBoolean("keepUnknown", false);
             if (keepUnknown) {
                 File unknown = new File(session, "unattributed");
                 if (!unknown.mkdir())
@@ -385,7 +409,10 @@ public final class CaptureService extends Service {
             }
             meta.put("label", label)
                 .put("uid", uid)
-                .put("scope", uid < 0 ? "whole-device" : "socket-association")
+                .put("uids", new JSONArray(uids))
+                .put("processes", CaptureTargets.sessionJson(targets))
+                .put("scope", wholeDevice ? "whole-device"
+                    : targets.isEmpty() ? "socket-association" : "package-socket-association")
                 .put("started", System.currentTimeMillis())
                 .put("state", "starting")
                 .put("protocol", proto)
@@ -396,13 +423,13 @@ public final class CaptureService extends Service {
                 .put("pendingBytes", 8 * 1024 * 1024)
                 .put("captureSource", "AF_PACKET/SOCK_DGRAM")
                 .put("attribution",
-                    uid < 0 ? "not-requested" : "best-effort; unknown flows excluded and counted");
+                    wholeDevice ? "not-requested" : "best-effort; unknown flows counted separately");
             PacketStore.saveManifest(session, meta);
             publish(meta);
             authorization = RootWindowLease.pause();
             child = root(this,
                 "capture " + quote(session.getAbsolutePath()) + " " + android.os.Process.myUid()
-                    + " " + uid + " " + proto + " " + iface + " " + (keepUnknown ? "1" : "0"));
+                    + " " + targetArgument + " " + proto + " " + iface + " " + (keepUnknown ? "1" : "0"));
             java.util.concurrent.atomic.AtomicBoolean handshake =
                 new java.util.concurrent.atomic.AtomicBoolean();
             final Process startedChild = child;
@@ -442,6 +469,7 @@ public final class CaptureService extends Service {
                             meta.put(k, j.get(k));
                         }
                         if (type.equals("stopped")) {
+                            clips.close(Subcaptures.nowMicros());
                             terminal = true;
                             meta.put("captureDurationMillis",
                                 Math.max(0,
@@ -450,16 +478,19 @@ public final class CaptureService extends Service {
                                             "captureElapsedStart", SystemClock.elapsedRealtime())));
                             boolean loss = j.optLong("kernelDrops") > 0
                                 || j.optLong("queueDrops") > 0 || j.optLong("truncated") > 0
+                                || j.optInt("unavailableTargetPids") > 0
                                 || !j.optBoolean("kernelStatsAvailable")
                                 || !j.optString("error").isEmpty();
                             meta.put("state", loss ? "attention" : "saved")
                                 .put("finished", System.currentTimeMillis());
                         }
                     } else if (type.equals("error")) {
+                        clips.close(Subcaptures.nowMicros());
                         meta.put("error", j.optString("message")).put("state", "error");
                     }
                     publish(meta);
                     if (type.equals("stopped") || System.currentTimeMillis() - lastSave > 1000) {
+                        meta.put("subcaptureIntervals", clips.intervals());
                         PacketStore.saveManifest(session, meta);
                         lastSave = System.currentTimeMillis();
                     }
@@ -483,6 +514,8 @@ public final class CaptureService extends Service {
             } catch (Exception ignored) {
             }
         } finally {
+            clips.close(Subcaptures.nowMicros());
+            stopping = true;
             if (timeline != null) {
                 timeline.close();
                 if (!timeline.error.isEmpty())
@@ -500,6 +533,7 @@ public final class CaptureService extends Service {
                         Math.max(0,
                             SystemClock.elapsedRealtime() - meta.optLong("captureElapsedStart")));
                 meta.put("finished", System.currentTimeMillis());
+                meta.put("subcaptureIntervals", clips.intervals());
                 if (session != null)
                     PacketStore.saveManifest(session, meta);
             } catch (Exception e) {
@@ -521,6 +555,12 @@ public final class CaptureService extends Service {
                     stopping = true;
                     meta.put("stateBeforeReport", meta.optString("state"));
                     publish(new JSONObject(meta.toString()).put("state", "checking"));
+                    try {
+                        clips.save(session, meta);
+                    } catch (Exception e) {
+                        meta.put("subcaptureError", e.toString());
+                        publish(new JSONObject(meta.toString()).put("state", "checking"));
+                    }
                     IntegrityReport.generate(session, meta, () -> false);
                     if (u.isDirectory())
                         IntegrityReport.generate(u, PacketStore.manifest(u), () -> false);
@@ -546,11 +586,18 @@ public final class CaptureService extends Service {
             active = false;
             stopping = false;
             new Handler(getMainLooper()).post(() -> {
+                if (subcaptures == clips) {
+                    subcaptures = null;
+                    cancelBallTransition();
+                    foldedSide = 0;
+                }
                 if (exiting)
                     finishTool();
                 else {
                     getSystemService(NotificationManager.class)
-                        .notify(10, notification("已停止并保存 · 点击展开工作台"));
+                        .notify(10, notification(meta.has("subcaptureError")
+                                ? "子抓包保存失败 · 点击查看详情"
+                                : "已停止并保存 · 点击展开工作台"));
                     showBall();
                 }
             });
@@ -575,6 +622,9 @@ public final class CaptureService extends Service {
         }
         requestedStop = true;
         stopping = true;
+        Subcaptures clips = subcaptures;
+        if (clips != null)
+            clips.close(Subcaptures.nowMicros());
         windows.post(this::refreshBall);
         Process p = child;
         if (p != null)
@@ -583,6 +633,21 @@ public final class CaptureService extends Service {
                 p.getOutputStream().flush();
             } catch (IOException ignored) {
             }
+    }
+    boolean canToggleSubcapture() {
+        return active && !stopping && subcaptures != null
+            && snapshot().optString("state").equals("capturing");
+    }
+    boolean subcaptureRecording() {
+        Subcaptures clips = subcaptures;
+        return clips != null && clips.recording();
+    }
+    void toggleSubcapture() {
+        Subcaptures clips = subcaptures;
+        if (clips != null && canToggleSubcapture()) {
+            clips.toggle(Subcaptures.nowMicros());
+            refreshBall();
+        }
     }
     private int dp(float n) {
         return (int) (n * getResources().getDisplayMetrics().density + .5f);
@@ -597,10 +662,17 @@ public final class CaptureService extends Service {
             return;
         }
         ball = new CaptureBubble(overlayContext);
-        ball.setOnClickListener(v -> openWorkspace());
+        ball.setOnClickListener(v -> {
+            if (foldedSide != 0)
+                animateBallEdge(0);
+            else
+                openWorkspace();
+        });
+        ball.setSubcaptureAction(this::toggleSubcapture);
         int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
         ballParams = new WindowManager.LayoutParams(dp(52), dp(52),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT);
         ballParams.layoutInDisplayCutoutMode =
@@ -609,54 +681,67 @@ public final class CaptureService extends Service {
         ballParams.gravity = Gravity.TOP | Gravity.LEFT;
         ballAnchorX = getSharedPreferences("settings", 0).getInt("ballX", dp(12));
         ballAnchorY = getSharedPreferences("settings", 0).getInt("ballY", dp(180));
-        ball.setState(
-            BubbleState.from(snapshot(), active, stopping, SystemClock.elapsedRealtime()));
-        placeBall();
+        setBallState();
+        layoutBall(ballLayout(wm.getCurrentWindowMetrics().getBounds()), false);
         ball.setOnTouchListener(new View.OnTouchListener() {
             float startX, startY;
             int bx, by;
-            boolean moved;
+            boolean moved, clipButton, tracking;
             public boolean onTouch(View v, android.view.MotionEvent e) {
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        ballDragging = true;
                         startX = e.getRawX();
                         startY = e.getRawY();
+                        tracking = true;
+                        if (ballTransition != null) {
+                            ballTransition.end();
+                            tracking = startX >= ballParams.x && startX < ballParams.x + ballParams.width
+                                && startY >= ballParams.y && startY < ballParams.y + ballParams.height;
+                            if (!tracking)
+                                return true;
+                        }
+                        ballDragging = true;
+                        v.setPressed(true);
                         bx = ballParams.x;
                         by = ballParams.y;
                         moved = false;
+                        clipButton = ball.isSubcaptureButton(startX - bx, ballParams.width);
                         return true;
                     case MotionEvent.ACTION_MOVE:
+                        if (!tracking || !ballDragging)
+                            return true;
                         float dx = e.getRawX() - startX, dy = e.getRawY() - startY;
-                        if (Math.hypot(dx, dy) > dp(7))
+                        if (Math.hypot(dx, dy) > dp(7)) {
                             moved = true;
-                        if (moved) {
-                            if (ball == null)
-                                return true;
-                            WindowMetrics metrics = wm.getCurrentWindowMetrics();
-                            android.graphics.Rect bounds = metrics.getBounds();
-                            android.graphics.Insets in =
-                                metrics.getWindowInsets().getInsetsIgnoringVisibility(
-                                    WindowInsets.Type.systemBars()
-                                    | WindowInsets.Type.displayCutout());
-                            BubbleLayout box = BubbleLayout.drag(bounds.width(), bounds.height(),
-                                in.left, in.top, in.right, in.bottom, bx + (int) dx, by + (int) dy,
-                                ballParams.width, ballParams.height, dp(4));
-                            ballParams.x = box.x;
-                            ballParams.y = box.y;
-                            try {
-                                wm.updateViewLayout(ball, ballParams);
-                            } catch (Exception ignored) {
-                            }
+                            v.setPressed(false);
                         }
+                        if (moved && foldedSide == 0)
+                            dragBallTo(bx + (int) dx, by + (int) dy);
                         return true;
                     case MotionEvent.ACTION_UP:
-                        finishBallDrag();
-                        if (!moved)
-                            v.performClick();
+                        if (!tracking || !ballDragging)
+                            return true;
+                        tracking = false;
+                        v.setPressed(false);
+                        float releasedX = e.getRawX() - startX, releasedY = e.getRawY() - startY;
+                        if (moved || Math.hypot(releasedX, releasedY) > dp(7)) {
+                            if (foldedSide == 0)
+                                dragBallTo(bx + (int) releasedX, by + (int) releasedY);
+                            finishBallDrag(foldSide(e, releasedX, releasedY));
+                        } else {
+                            ballDragging = false;
+                            if (clipButton)
+                                toggleSubcapture();
+                            else
+                                v.performClick();
+                        }
                         return true;
                     case MotionEvent.ACTION_CANCEL:
-                        finishBallDrag();
+                        if (!tracking)
+                            return true;
+                        tracking = false;
+                        v.setPressed(false);
+                        finishBallDrag(0);
                         return true;
                 }
                 return true;
@@ -671,6 +756,7 @@ public final class CaptureService extends Service {
     }
     private void removeBall() {
         windows.removeCallbacks(ballTick);
+        cancelBallTransition();
         ballDragging = false;
         if (ball != null) {
             try {
@@ -687,13 +773,10 @@ public final class CaptureService extends Service {
             workspace.resized();
         if (ball == null)
             return;
+        cancelBallTransition();
         if (ballDragging)
-            finishBallDrag();
-        placeBall();
-        try {
-            wm.updateViewLayout(ball, ballParams);
-        } catch (Exception ignored) {
-        }
+            finishBallDrag(0);
+        updateBall();
     }
     private void refreshBall() {
         windows.removeCallbacks(ballTick);
@@ -703,48 +786,130 @@ public final class CaptureService extends Service {
     private void updateBall() {
         if (ball == null)
             return;
-        ball.setState(
-            BubbleState.from(snapshot(), active, stopping, SystemClock.elapsedRealtime()));
-        if (!ballDragging) {
-            int x = ballParams.x, y = ballParams.y, w = ballParams.width, h = ballParams.height;
-            placeBall();
-            if (x != ballParams.x || y != ballParams.y || w != ballParams.width
-                || h != ballParams.height)
-                try {
-                    wm.updateViewLayout(ball, ballParams);
-                } catch (Exception ignored) {
-                }
-        }
+        setBallState();
+        if (!ballDragging && ballTransition == null)
+            layoutBall(ballLayout(wm.getCurrentWindowMetrics().getBounds()), true);
     }
-    private void placeBall() {
-        WindowMetrics metrics = wm.getCurrentWindowMetrics();
-        android.graphics.Rect bounds = metrics.getBounds();
-        android.graphics.Insets in = metrics.getWindowInsets().getInsetsIgnoringVisibility(
-            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-        BubbleLayout box = BubbleLayout.fit(bounds.width(), bounds.height(), in.left, in.top,
-            in.right, in.bottom, ballAnchorX, ballAnchorY, dp(52), dp(ball.expanded() ? 148 : 52),
-            dp(ball.expanded() ? 58 : 52), dp(4));
+    private void setBallState() {
+        ball.setState(BubbleState.from(snapshot(), active, stopping, SystemClock.elapsedRealtime()),
+            foldedSide, canToggleSubcapture(), subcaptureRecording());
+    }
+    private BubbleLayout ballLayout(android.graphics.Rect bounds) {
+        BubbleLayout box = BubbleLayout.fit(bounds.width(), bounds.height(), 0, 0, 0, 0,
+            ballAnchorX, ballAnchorY, dp(52), ball.preferredWidth(), ball.preferredHeight(), 0);
+        int part = Math.min(box.width, ball.foldedWidth());
+        // The hidden portion stays off the physical display. No resize or extra touch area.
+        return foldedSide == 0 ? box : new BubbleLayout(
+            foldedSide < 0 ? part - box.width : bounds.width() - part, box.y, box.width, box.height,
+            foldedSide > 0);
+    }
+    private void dragBallTo(int x, int y) {
+        android.graphics.Rect bounds = wm.getCurrentWindowMetrics().getBounds();
+        layoutBall(BubbleLayout.drag(bounds.width(), bounds.height(), 0, 0, 0, 0,
+            x, y, ballParams.width, ballParams.height, 0), true);
+    }
+    private void layoutBall(BubbleLayout box, boolean updateWindow) {
+        if (box.x == ballParams.x && box.y == ballParams.y && box.width == ballParams.width
+            && box.height == ballParams.height)
+            return;
         ballParams.width = box.width;
         ballParams.height = box.height;
         ballParams.x = box.x;
         ballParams.y = box.y;
+        if (updateWindow)
+            try {
+                wm.updateViewLayout(ball, ballParams);
+            } catch (Exception ignored) {
+            }
     }
-    private void finishBallDrag() {
+    private int foldSide(MotionEvent event, float dx, float dy) {
+        if (foldedSide != 0 || Math.abs(dx) < dp(28) || Math.abs(dx) <= Math.abs(dy) * 1.5f)
+            return 0;
+        int width = wm.getCurrentWindowMetrics().getBounds().width();
+        boolean atEdge = dx < 0 ? ballParams.x == 0 : ballParams.x + ballParams.width == width;
+        boolean fast = Math.abs(dx) / Math.max(1, event.getEventTime() - event.getDownTime())
+            >= dp(.7f);
+        // The small idle button still supports a slow drag all the way to the edge.
+        boolean fold = ball.expanded() ? atEdge || fast : atEdge && fast;
+        return !fold ? 0 : dx < 0 ? -1 : 1;
+    }
+    private void finishBallDrag(int side) {
         ballDragging = false;
         if (ball == null)
             return;
-        WindowMetrics metrics = wm.getCurrentWindowMetrics();
-        android.graphics.Insets in = metrics.getWindowInsets().getInsetsIgnoringVisibility(
-            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-        ballAnchorX = BubbleLayout.anchorX(
-            ballParams.x, ballParams.width, dp(52), metrics.getBounds().width(), in.left, in.right);
+        int width = wm.getCurrentWindowMetrics().getBounds().width();
+        int edge = side != 0 ? side : foldedSide;
+        ballAnchorX = edge < 0 ? 0 : edge > 0 ? width - dp(52)
+            : BubbleLayout.anchorX(ballParams.x, ballParams.width, dp(52), width, 0, 0);
         ballAnchorY = ballParams.y + (ballParams.height - dp(52)) / 2;
+        saveBallPosition();
+        if (side != 0)
+            animateBallEdge(side);
+        else
+            refreshBall();
+    }
+    private void saveBallPosition() {
         getSharedPreferences("settings", 0)
             .edit()
             .putInt("ballX", ballAnchorX)
             .putInt("ballY", ballAnchorY)
             .apply();
-        refreshBall();
+    }
+    private void animateBallEdge(int side) {
+        cancelBallTransition();
+        int edge = side != 0 ? side : foldedSide;
+        boolean opening = side == 0;
+        android.graphics.Rect bounds = wm.getCurrentWindowMetrics().getBounds();
+        int screenWidth = bounds.width();
+        if (opening) {
+            // Rebase on the current screen, including when the tab was rotated while folded.
+            ballAnchorX = edge < 0 ? 0 : screenWidth - dp(52);
+            saveBallPosition();
+        }
+        BubbleLayout start = new BubbleLayout(ballParams.x, ballParams.y,
+            ballParams.width, ballParams.height, edge > 0);
+        foldedSide = side;
+        setBallState();
+        BubbleLayout end = ballLayout(bounds);
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            refreshBall();
+            return;
+        }
+        ValueAnimator motion = ValueAnimator.ofFloat(0, 1);
+        ballTransition = motion;
+        motion.setDuration(opening ? 315 : 225);
+        motion.setInterpolator(opening ? new OvershootInterpolator(1.6f)
+            : new PathInterpolator(.22f, .61f, .3f, 1f));
+        int overshoot = opening ? dp(7) : 0;
+        int wide = Math.max(start.width, end.width);
+        int narrow = Math.min(wide, ball.foldedWidth());
+        int span = Math.max(1, wide - narrow);
+        motion.addUpdateListener(frame -> {
+            BubbleLayout slide = BubbleLayout.edgeSlide(start, end, screenWidth, edge,
+                (float) frame.getAnimatedValue(), overshoot, opening);
+            float reveal = Math.max(0, Math.min(1, (slide.visibleWidth(screenWidth) - narrow) / (float) span));
+            ball.setEdgeTransition(edge, narrow, reveal);
+            layoutBall(slide, true);
+        });
+        motion.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (ballTransition != motion)
+                    return;
+                ballTransition = null;
+                ball.setEdgeTransition(0, 0, 0);
+                refreshBall();
+            }
+        });
+        motion.start();
+    }
+    private void cancelBallTransition() {
+        ValueAnimator current = ballTransition;
+        if (current == null)
+            return;
+        ballTransition = null;
+        current.cancel();
+        ball.setEdgeTransition(0, 0, 0);
     }
     @Override
     public void onDestroy() {

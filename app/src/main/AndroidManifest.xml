@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.netcap.app" android:versionCode="13" android:versionName="0.6.0-three-features-test">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.netcap.app" android:versionCode="28" android:versionName="0.8.9-process-memory-fix">
     <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -16,6 +16,16 @@
         </activity>
         <activity android:name=".StorageAccessActivity" android:exported="false" android:excludeFromRecents="true" />
         <activity android:name=".McpSettingsActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".TlsSetupActivity" android:label="TLS 分析准备" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".TlsCorrelationActivity" android:label="PCAP 候选关联" android:exported="false" />
+        <activity android:name=".TlsProxyActivity" android:label="本机显式 TLS 代理" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".TlsTransparentActivity" android:label="Root TLS 单目标实验" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <service android:name=".TlsTransparentService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-initiated single-target Root TLS experiment with visible stop and exact route cleanup" />
+        </service>
+        <service android:name=".TlsProxyService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-initiated loopback fixed-target TLS CONNECT analysis with private recording and visible stop control" />
+        </service>
         <service android:name=".CaptureService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-initiated local Root packet capture with visible status and stop controls" />
         </service>

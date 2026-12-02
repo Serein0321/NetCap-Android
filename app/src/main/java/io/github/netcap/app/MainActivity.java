@@ -100,6 +100,26 @@ public final class MainActivity extends Activity {
         gap(content, 26);
         content.addView(panel());
         gap(content, 20);
+        LinearLayout tls = new LinearLayout(this);
+        tls.setOrientation(LinearLayout.VERTICAL);
+        tls.setPadding(style.dp(20), style.dp(18), style.dp(20), style.dp(18));
+        tls.setBackground(style.shape(palette.workspace, 24, true));
+        tls.addView(style.title("TLS 明文准备", 15, palette.text));
+        tls.addView(style.text("准备本机证书和 Root 信任，在工作台查看已有 TLS 明文会话。自动接管仍待完成。", 12, palette.muted));
+        Button tlsSetup = style.button("准备 TLS 证书", false);
+        tlsSetup.setId(Ids.TLS_SETUP);
+        tlsSetup.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(this, TlsSetupActivity.class));
+            } catch (Exception e) {
+                Toast.makeText(this, "无法打开 TLS 准备向导，请返回后重试", Toast.LENGTH_LONG).show();
+            }
+        });
+        LinearLayout.LayoutParams tlsParams = new LinearLayout.LayoutParams(-1, -2);
+        tlsParams.topMargin = style.dp(12);
+        tls.addView(tlsSetup, tlsParams);
+        content.addView(tls);
+        gap(content, 20);
 
         TextView footer = style.text("抓包数据保存在本机", 11, palette.disabled);
         footer.setGravity(Gravity.CENTER);

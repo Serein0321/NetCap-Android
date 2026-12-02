@@ -195,3 +195,22 @@ adb -s <模拟器序列号> shell am instrument -w io.github.netcap.app/.SelfTes
 - 文件：`NetCapture-0.1.0-test.apk`。
 - SHA-256：`2D4E5F34D8A455A6981DCE3FF536B7D869AF25F4B79434BBF2A80B064390ED00`。
 - 这是开发签名、可调试的测试版；源码包不包含开发签名私钥。
+
+## 2026-12-02 包名目标与启动阶段抓包（0.8.8）
+
+- 选择设置只持久保存包名和标签；旧 PID/启动时间/UID 目标在加载时迁移，同包的多个 PID 合并。启动抓包时通过 PackageManager 重新解析 UID；已卸载或不可访问的包报错，不会扩大为整机范围。
+- 选择界面查询当前用户的已安装应用，支持包名搜索和未运行应用；无需 Root 列进程。原生核心新增 `uids:` 集合过滤，在目标进程存在之前即可完成启动，同 UID 子进程和重启后新 PID 自动纳入。
+- `tests/run-checks.ps1` 全部通过，包括新增 `CaptureTargetsChecks` 23 项：旧数据迁移、PID 去重、重启恢复、UID 更新、多应用、共享 UID 去重、无效包名和解析失败阻止。
+- Linux/WSL Root 真 UDP 集成 `tests/package_capture.py` 通过：核心 ready 后才创建目标进程，三轮共 12 个不同 PID；选中的两个 UID（含同 UID 第二进程）18 个首包/回包完整匹配 PCAP 和归属日志，对照 UID 被排除。
+- 原固定 PID 模式回归 `tests/multi_pid_capture.py` 两组通过：同 UID 与跨 UID 各 24 个双向包，排除未选 PID。
+- Android 36.1 模拟器 `tests/android/run-package-target-ui-checks.ps1` 16 项通过：旧双 PID 迁移为单包名、移除过期字段、强停 Chrome 后包名搜索和选中恢复、取消/勾选、工作台服务重建后恢复目标。日志：`build/package-target-ui-check/instrumentation-result.log`。
+- Android x86_64 原生核心 `selftest` 通过，包含新 UID 范围解析/拒绝非法参数和原 65,536 组解析边界检查。
+- arm64-v8a/x86_64 构建与 APK v3 签名校验通过。安装包：`build/outputs/NetCap-0.8.8-package-capture-test.apk`；SHA-256：`60B21895227171468EE16FE6F9C70B08D55CEC4D4788BA306ED743AC7F1F35B1`。
+- 界限：真实网络测试在 Linux Root 下完成，Android 模拟器用于界面/解析验证；没有覆盖安装或操作连接的实体手机。共享 UID、隔离 UID、短寿命 socket、VPN 等关联限制仍存在，不承诺任意应用的每个启动包都能归属。
+
+## 2026-12-02 用户纠正：恢复进程列表（0.8.9）
+
+- 撤销 0.8.8 的已安装应用列表及“按包名”显示改造，恢复原 Root 进程枚举、排序、逐 PID 行、进程名/包名及内存显示和 PID 搜索。记忆目标仍以包名为依据；进程退出不会清空已选目标。
+- 23 项 CaptureTargets 主机检查通过。Android 36.1 模拟器使用可控进程快照完成 28 项界面检查：同包不同 PID 保留独立行、PID/包名显示与搜索、按包名恢复勾选、换 PID 后继续恢复、旧 PID 被其他包复用时不误选、目标退出时不追加已安装应用行且保留选择。
+- 本轮界面测试使用模拟进程数据，不冒充实体 Root 进程枚举；原枚举函数已恢复。未修改本轮无关抓包核心，启动前抓包的底层证据见上一节。
+- arm64-v8a/x86_64 构建和 v3 签名校验通过；`git diff --check` 通过。安装包 `build/outputs/NetCap-0.8.9-process-memory-fix.apk`，SHA-256 `1320583B74DADF6826958446A276EB7F68E444D6088A75872B729633A8920779`。

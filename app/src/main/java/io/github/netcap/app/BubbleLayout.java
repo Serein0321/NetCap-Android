@@ -3,7 +3,7 @@ package io.github.netcap.app;
 final class BubbleLayout {
     final int x, y, width, height;
     final boolean right;
-    private BubbleLayout(int x, int y, int w, int h, boolean right) {
+    BubbleLayout(int x, int y, int w, int h, boolean right) {
         this.x = x;
         this.y = y;
         width = w;
@@ -37,5 +37,22 @@ final class BubbleLayout {
     static int anchorX(int x, int width, int idle, int screenW, int left, int insetRight) {
         long center = left + (Math.max(1, screenW - left - Math.max(0, insetRight))) / 2L;
         return x + width / 2L > center ? x + width - idle : x;
+    }
+
+    static BubbleLayout edgeSlide(BubbleLayout start, BubbleLayout end, int screenWidth,
+        int side, float progress, int overshoot, boolean opening) {
+        int width = Math.max(start.width, end.width);
+        // Keep the moving window at panel width. The display edge clips the tucked portion.
+        int from = start.x, to = end.x;
+        int x = Math.round(from + (to - from) * progress);
+        if (opening && progress > 1)
+            x = side < 0 ? Math.min(Math.min(screenWidth - width, to + overshoot), x)
+                         : Math.max(Math.max(0, to - overshoot), x);
+        int y = Math.round(end.y + (start.y - end.y) * Math.max(0, 1 - progress));
+        return new BubbleLayout(x, y, width, end.height, side > 0);
+    }
+
+    int visibleWidth(int screenWidth) {
+        return Math.max(0, Math.min(screenWidth, x + width) - Math.max(0, x));
     }
 }

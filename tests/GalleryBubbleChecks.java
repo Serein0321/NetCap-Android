@@ -19,7 +19,10 @@ public final class GalleryBubbleChecks {
                               .put("captureElapsedStart", 1000);
         String before = data.toString();
         BubbleState s = BubbleState.from(data, true, false, 66000);
-        need(s.mode == BubbleState.Mode.RECORDING && s.expanded, "active shape");
+        need(s.mode == BubbleState.Mode.RECORDING && s.expanded && s.hasTiming, "active timer");
+        need(BubbleState.from(data, true, false, 1000).clock.equals("00:00")
+                && BubbleState.from(data, true, false, 1000).hasTiming,
+            "timer is visible from the first second");
         need(s.written == 12345 && s.up == 7000 && s.down == 5000,
             "written count not ingress/unknown");
         need(s.clock.equals("01:05") && s.total.equals("12.3K"), "timer and bounded abbreviation");
@@ -28,7 +31,8 @@ public final class GalleryBubbleChecks {
         need(data.toString().equals(before), "display does not mutate capture snapshot");
         data.put("captureDurationMillis", 8000).put("state", "checking");
         s = BubbleState.from(data, true, true, 999999);
-        need(s.mode == BubbleState.Mode.CHECKING && s.clock.equals("00:08"), "report timer frozen");
+        need(s.mode == BubbleState.Mode.CHECKING && s.hasTiming && s.clock.equals("00:08"),
+            "report timer frozen");
         data.put("state", "capturing").remove("captureDurationMillis");
         need(BubbleState.from(data, true, true, 66000).mode == BubbleState.Mode.STOPPING,
             "stopping distinct from recording");
@@ -39,7 +43,8 @@ public final class GalleryBubbleChecks {
                 && !s.description.contains("300"),
             "new capture never shows previous counts");
         s = BubbleState.from(new JSONObject(), true, false, 999999);
-        need(s.written == 0 && s.mode == BubbleState.Mode.STARTING, "fresh initial snapshot");
+        need(s.written == 0 && s.mode == BubbleState.Mode.STARTING && !s.hasTiming,
+            "waiting for root does not start the timer");
         data.put("state", "error");
         s = BubbleState.from(data, false, false, 999999);
         need(s.mode == BubbleState.Mode.ERROR && s.attention && !s.expanded,
@@ -103,6 +108,26 @@ public final class GalleryBubbleChecks {
         need(tiny.width > 0 && tiny.height > 0 && tiny.x + tiny.width <= 10
                 && tiny.y + tiny.height <= 10,
             "constrained screen never negative");
+        for (int side : new int[] {-1, 1}) {
+            BubbleLayout panel = new BubbleLayout(150, 320, 144, 48, side > 0);
+            BubbleLayout tab = new BubbleLayout(side < 0 ? -116 : 372, 320, 144, 48, side > 0);
+            BubbleLayout depart = BubbleLayout.edgeSlide(panel, tab, 400, side, 0, 0, false);
+            need(depart.x == panel.x && depart.width == panel.width,
+                "fold starts from the actual release position");
+            BubbleLayout middle = BubbleLayout.edgeSlide(panel, tab, 400, side, .85f, 0, false);
+            need(middle.width == panel.width && middle.visibleWidth(400) > 28
+                    && middle.visibleWidth(400) < panel.width,
+                "display edge gradually clips the panel while it slides");
+            BubbleLayout folded = BubbleLayout.edgeSlide(panel, tab, 400, side, 1, 0, false);
+            need(folded.visibleWidth(400) == 28, "fold finishes with the tab visible");
+            BubbleLayout opened = new BubbleLayout(side < 0 ? 0 : 256, 320, 144, 48, side > 0);
+            BubbleLayout spring = BubbleLayout.edgeSlide(tab, opened, 400, side, 1.11f, 7, true);
+            need(spring.width == opened.width && spring.x == opened.x - side * 7,
+                "opening overshoot moves inwards by at most 7 pixels");
+            BubbleLayout settled = BubbleLayout.edgeSlide(tab, opened, 400, side, 1, 7, true);
+            need(settled.x == opened.x && settled.width == opened.width,
+                "spring settles at the normal width");
+        }
         System.out.println("PASS " + checks
             + (" gallery/bubble assertions; lifecycle states, exact/compact counters, drag "
                + "geometry and font-aware grid"));
